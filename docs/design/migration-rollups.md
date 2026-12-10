@@ -1,6 +1,6 @@
 # Migration rollups
 
-A rollup replaces a long run of migrations with a few baseline files that build the same database. New databases run the baseline; existing databases have their history rows swapped for the baseline's rows, and the old files move to `migrations/.old/` until every database has converted.
+A rollup replaces a long run of migrations with a few baseline files that build the same database. Once a rollup is run, all new databases start from the baseline dump, existing databases have their history rows swapped for the baseline rows, and the old migration files are moved to `migrations/.old/` and eventually removed.
 
 ## Contents
 
