@@ -50,14 +50,16 @@ convert false
 3 e7a2…
 ```
 
-- **Checksums** are computed the same way sqlx already computes them when it reads migration files, `ignored-chars` included ([`source.rs` L276, L296-L303](https://github.com/transact-rs/sqlx/blob/8d44fea7e6dc80c91b4b7811f269bd38818b19e3/sqlx-core/src/migrate/source.rs#L296-L303)). The conversion writes these exact values into the history table.
-- **Embedding.** `migrate!()` embeds `.old/*.sql` and `BASELINE` with `include_str!`, so an edit to either triggers a rebuild ([`migrate.rs` L61-L62](https://github.com/transact-rs/sqlx/blob/8d44fea7e6dc80c91b4b7811f269bd38818b19e3/sqlx-macros-core/src/migrate.rs#L61-L62)).
-- **`#[sqlx::test]`** needs only the new set, because test databases always start empty.
-- **Older sqlx versions** skip subdirectories ([`source.rs` L206-L209](https://github.com/transact-rs/sqlx/blob/8d44fea7e6dc80c91b4b7811f269bd38818b19e3/sqlx-core/src/migrate/source.rs#L206-L209)), so they see only the new set ([Rollout](#rollout) covers the risk).
+A few details about these files:
+
+- Checksums in `BASELINE` are calculated the same way sqlx does it today when it reads migration files, `ignored-chars` included ([`source.rs` L276, L296-L303](https://github.com/transact-rs/sqlx/blob/8d44fea7e6dc80c91b4b7811f269bd38818b19e3/sqlx-core/src/migrate/source.rs#L296-L303)). These are the exact values the conversion will write into the history table.
+- `migrate!()` embeds `.old/*.sql` and `BASELINE` with `include_str!`, so changing any of them will trigger a rebuild ([`migrate.rs` L61-L62](https://github.com/transact-rs/sqlx/blob/8d44fea7e6dc80c91b4b7811f269bd38818b19e3/sqlx-macros-core/src/migrate.rs#L61-L62)).
+- `#[sqlx::test]` only needs the new set, as test databases always start empty.
+- Older sqlx versions skip subdirectories ([`source.rs` L206-L209](https://github.com/transact-rs/sqlx/blob/8d44fea7e6dc80c91b4b7811f269bd38818b19e3/sqlx-core/src/migrate/source.rs#L206-L209)), so they will only see the new set. The [Rollout](#rollout) section explains why this matters.
 
 ## Run time
 
-Before running anything, sqlx reads `_sqlx_migrations` and works out which situation the database is in. Rows written by other migrators that share the table are left alone under `ignore_missing`, as they are today.
+Before running any migration, sqlx reads `_sqlx_migrations` and figures out which state the database is in. Rows from other migrators that share the same table are left alone with `ignore_missing`, same as today.
 
 ```mermaid
 flowchart TD
@@ -78,91 +80,84 @@ flowchart TD
 |---|---|---|
 | Fresh | none known | Baseline and later files run |
 | Current | all in the new set | Pending new files run |
-| Old | old-set rows, plus any new files above the threshold | Runs any old migrations not yet applied, converts the history if `convert` is on, then runs migrations written after the rollup |
-| Neither | a row in neither set, or a checksum that differs | `VersionMissing` or `VersionMismatch`, naming the version |
-| Old, `.old/` deleted | old-set rows | `VersionMissing`; recovery is to run a release that still has `.old/`, then the current one |
+| Old | old-set rows, plus any new files above the threshold | Runs old migrations that weren't applied yet, converts the history if `convert` is on, then runs migrations written after the rollup |
+| Neither | a row in neither set, or a checksum that differs | `VersionMissing` or `VersionMismatch` for that version |
+| Old, `.old/` deleted | old-set rows | `VersionMissing`. To recover, run a release that still has `.old/` and then the current one |
 
-The conversion runs in one transaction:
+The conversion itself is one transaction:
 
 ```sql
 BEGIN;                                  -- BEGIN IMMEDIATE on SQLite
-DELETE FROM _sqlx_migrations WHERE version = ANY($1);   -- old-set versions; batched on MySQL and SQLite
--- the deleted row count must equal the number of old-set rows sqlx read before; otherwise ROLLBACK and start over
+DELETE FROM _sqlx_migrations WHERE version = ANY($1);   -- old-set versions, batched on MySQL and SQLite
+-- the deleted row count must match the old-set rows sqlx read before, otherwise ROLLBACK and start over
 INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
-VALUES /* one row per BASELINE line, execution_time -1 as skip writes */;
+VALUES /* one row per BASELINE line, execution_time -1 like skip does */;
 COMMIT;
 ```
 
-- **Row-count check.** Conversion doesn't rely on the lock, because there isn't always one: SQLite's lock does nothing ([`migrate.rs` L149-L155](https://github.com/transact-rs/sqlx/blob/8d44fea7e6dc80c91b4b7811f269bd38818b19e3/sqlx-sqlite/src/migrate.rs#L149-L155)), `set_locking(false)` turns it off, and `sqlx migrate run` takes none. If two processes convert at once, the second deletes fewer rows than it expected, rolls back, reads the table again and finds the database already converted.
-- **Rows above the threshold stay.** In a mixed history they are kept and never deleted.
-- **The deleted rows are logged** (version, description, `installed_on`) before they are removed, because the table no longer holds them afterwards.
+If two processes try to convert at the same time, the second one will delete fewer rows than it expected, roll back, read the table again and see that the database is already converted. We need this check because we can't always rely on the lock: on SQLite the lock does nothing ([`migrate.rs` L149-L155](https://github.com/transact-rs/sqlx/blob/8d44fea7e6dc80c91b4b7811f269bd38818b19e3/sqlx-sqlite/src/migrate.rs#L149-L155)), `set_locking(false)` turns it off, and `sqlx migrate run` doesn't take it at all.
+
+Rows above the threshold are never deleted, so a mixed history keeps them. Before deleting the old rows sqlx logs them (version, description, `installed_on`), because after the conversion they are gone from the table.
 
 ## Rollout
 
-Conversion can't be undone. A release built before the rollup doesn't recognise the new history rows. By default it stops with `VersionMissing`. With `set_ignore_missing(true)` ([`migrator.rs` L367-L369](https://github.com/transact-rs/sqlx/blob/8d44fea7e6dc80c91b4b7811f269bd38818b19e3/sqlx-core/src/migrate/migrator.rs#L367-L369)) it concludes nothing was applied and runs the old migrations again on a live database. An older sqlx reading the new layout does the same. So the rollup ships in one release and conversion is turned on in the next:
+Conversion can't be undone. If you roll back to a release built before the rollup, it won't recognise the new history rows. By default it will stop with `VersionMissing`, but with `set_ignore_missing(true)` ([`migrator.rs` L367-L369](https://github.com/transact-rs/sqlx/blob/8d44fea7e6dc80c91b4b7811f269bd38818b19e3/sqlx-core/src/migrate/migrator.rs#L367-L369)) it will think nothing was applied and run all the old migrations again on a live database. An older sqlx version reading the new layout will do the same. That's why the rollup ships in one release and the conversion is turned on in the next one:
 
 | Release | `BASELINE` | Fresh database | Old database | Rolling back to the previous release |
 |---|---|---|---|---|
-| A | `convert false` | Baseline | Stays on the old history; new files above the threshold apply on top | Safe: old rows are untouched |
-| B | `convert true` | Baseline | Converted | Safe: release A recognises converted databases as current |
+| A | `convert false` | Baseline | Stays on the old history, new files above the threshold are applied on top | Safe, old rows are untouched |
+| B | `convert true` | Baseline | Converted | Safe, release A already recognises converted databases |
 | C | `.old/` deleted | Baseline | `VersionMissing` | Safe |
 
 ## Decisions
 
 ### 1. Old history rows are replaced
 
-- **Why not keep them.** sqlx refuses to run when the history table has rows it doesn't recognise. Keeping the old rows would mean every build carries the old checksums forever, only so sqlx can recognise them.
-- **Version numbers.** Kept rows would also occupy their version numbers, so the new set could never start again at 1.
-- **Works on every driver.** The conversion only touches the history table, with plain DML.
+sqlx refuses to run when the history table has rows it doesn't recognise. If we kept the old rows, every build would need to carry the old checksums forever, just so sqlx can recognise them. Kept rows would also hold on to their version numbers, so the new set could never start again from 1. Replacing them only touches the history table with a plain `DELETE` and `INSERT`, so it works the same way on every driver.
 
 ### 2. Every history row is checked, against the new files first
 
-- **Matching.** Rows are matched by version and checksum, against the new set first, then the old set.
-- **Verbatim copies.** If an old file was copied unchanged into the baseline, a database that already ran it counts as on the new set and just runs the rest of the baseline.
-- **Mixed histories.** A database on the old set may also have new files above the threshold applied, for example from a branch merged during release A. It is classified as old.
-- **Shared tables.** Conversion deletes exactly the old set's versions, so other migrators sharing the table keep their rows ([issue 1189](https://github.com/transact-rs/sqlx/issues/1189)).
+Each row is matched by version and checksum, first against the new set and then against the old one. This way, if an old file was copied unchanged into the baseline, a database that already ran it is treated as being on the new set and just runs the rest of the baseline.
+
+A database on the old set can also have some new migrations above the threshold applied, for example from a branch merged during release A. We treat it as old.
+
+Conversion deletes only the old set's versions, so other migrators sharing the table keep their rows ([issue 1189](https://github.com/transact-rs/sqlx/issues/1189)).
 
 ### 3. A database that is behind catches up before converting
 
-Missing old migrations run before conversion, each in its own transaction where the driver supports one. MySQL commits DDL implicitly and does not honour `-- no-transaction` ([`migrate.rs` L201](https://github.com/transact-rs/sqlx/blob/8d44fea7e6dc80c91b4b7811f269bd38818b19e3/sqlx-mysql/src/migrate.rs#L201)). Running the old SQL by hand records nothing in the history table, so the way to catch up is always to run a release that still has the old files.
+If some old migrations weren't applied yet, they run first, each in its own transaction where the driver supports it. MySQL commits DDL implicitly and ignores `-- no-transaction` ([`migrate.rs` L201](https://github.com/transact-rs/sqlx/blob/8d44fea7e6dc80c91b4b7811f269bd38818b19e3/sqlx-mysql/src/migrate.rs#L201)). Running the old SQL by hand won't record anything in the history table, so the only way to catch up is to run a release that still has the old files.
 
 ### 4. `BASELINE` lists its files
 
-- **The check.** `migrate!()` and the CLI fail when a new file at or below the threshold is not listed.
-- **Why.** Someone starts a branch before the rollup and merges it after. Their migration's timestamp is older than the baseline's, so without this check, converted databases would treat it as part of the baseline and never run it.
-- **Where it matters.** This can only happen with timestamped baseline files; a baseline numbered 1, 2, 3 sorts before every timestamp.
+`migrate!()` and the CLI will fail if a new file at or below the threshold is not listed in `BASELINE`. Imagine someone starts a branch before the rollup and merges it after. Their migration has a timestamp older than the baseline, and without this check converted databases would treat it as part of the baseline and never run it. This can only happen with timestamped baseline files, because a baseline numbered 1, 2, 3 always sorts before any timestamp.
 
 ### 5. Conversion is switched on separately
 
-The `convert` line keeps conversion off in the release that introduces the rollup ([Rollout](#rollout)).
-- **While off:** fresh databases already start from the baseline, and old databases keep working.
-- **Once on:** every release that could still be rolled back to recognises converted databases.
+The `convert` line keeps conversion off in the release that introduces the rollup (see [Rollout](#rollout)). While it is off, new databases already start from the baseline and old ones keep working as before. By the time it is turned on, every release we could roll back to already recognises converted databases.
 
-### 6. The equivalence check is a command; the gate is opt-in
+### 6. The equivalence check is a command, and the gate is opt-in
 
-- **The check** ([Generating a baseline](#generating-a-baseline)) runs only when invoked, because it needs permission to create databases.
-- **With the gate on** (`[migrate] require-rollup-check = true` in `sqlx.toml`), `migrate!()` and `sqlx migrate run` refuse a baseline file without a matching checksum in `BASELINE`. Editing a baseline file after the check then fails the build until the check passes again.
-- **With the gate off,** the default, `BASELINE` still catches stray files (decision 4).
+The check (see [Generating a baseline](#generating-a-baseline)) only runs when you call it, because it needs permission to create databases.
+
+With `[migrate] require-rollup-check = true` in `sqlx.toml`, `migrate!()` and `sqlx migrate run` will refuse a baseline file that has no matching checksum in `BASELINE`. So if someone edits a baseline file after the check, the build fails until the check passes again. The gate is off by default, and `BASELINE` still catches stray files (decision 4).
 
 ### 7. One rollup step at a time
 
-- **One folder.** There is only ever one `.old/`. A database two rollups behind recovers by running each intermediate release in order.
-- **No table change.** The history table gets no new column or table.
-- **Later.** An `.old/` holding its own `.old/` would allow chained rollups.
+There is only ever one `.old/` folder, and the history table doesn't get any new columns or tables. A database that is two rollups behind recovers by running each release in between, in order. Later an `.old/` could hold its own `.old/` to allow chained rollups.
 
 ### 8. One planner, under the existing lock
 
-A pure function in sqlx-core takes the applied rows, the new set, the old set and `BASELINE`, and returns the plan. It needs no database, so every case is a unit test. `Migrator::run_direct`, the CLI `run`, `info`, `revert` and `Migrator::undo` all call it.
+All the logic lives in one pure function in sqlx-core. It takes the applied rows, the new set, the old set and `BASELINE`, and returns a plan. It doesn't need a database, so every case can be a unit test. `Migrator::run_direct`, `Migrator::undo` and the CLI `run`, `info` and `revert` all call it.
 
-- **Static checks run before the lock.** Stray files and missing checksums are found before `lock()`, so these new errors happen before the lock is taken and can't leave it held. Releasing the lock on every error is [PR 4539](https://github.com/transact-rs/sqlx/pull/4539); CLI locking is [PR 4520](https://github.com/transact-rs/sqlx/pull/4520).
-- **`run_to(target)`.** `target` is a new-set version. On an old database, a target below the threshold is refused (`RollupTargetBelowThreshold`); otherwise catch-up and conversion run first.
-- **`skip(target)`.** On an old database it records the missing old migrations as applied, converts if `convert` is on, then records new files up to `target`.
-- **`--dry-run`.** Prints the plan, including "would convert" and the rows it would delete, and writes nothing. The CLI checks `--target-version` only after planning.
-- **Revert and undo** never go below the threshold, whether or not the database has converted. `--target-version 0` reverts down to the threshold; an explicit target below it returns `RevertPastRollup`.
+- Stray files and missing checksums are checked before `lock()`, so these new errors can't leave the lock held. Releasing the lock on every error is handled in [PR 4539](https://github.com/transact-rs/sqlx/pull/4539), and CLI locking in [PR 4520](https://github.com/transact-rs/sqlx/pull/4520).
+- `run_to(target)` takes a new-set version. On an old database a target below the threshold is refused with `RollupTargetBelowThreshold`, otherwise catch-up and conversion run first.
+- `skip(target)` on an old database marks the missing old migrations as applied, converts if `convert` is on, and then marks new files up to `target`.
+- `--dry-run` prints the plan, including "would convert" and the rows it would delete, and doesn't write anything. The CLI checks `--target-version` only after planning.
+- Revert and undo never go below the threshold, whether the database was converted or not. `--target-version 0` reverts down to the threshold, and an explicit target below it returns `RevertPastRollup`.
 
 ## Other tools
 
-Prisma, Rails and Alembic have no consolidation feature, so most of their cells are empty.
+Prisma, Rails and Alembic don't have a consolidation feature, so their columns are mostly empty.
 
 | | Django | Flyway | Atlas | Prisma | Rails | Alembic |
 |---|---|---|---|---|---|---|
@@ -190,41 +185,39 @@ flowchart LR
     C -- no --> E[Report the differences]
 ```
 
-`sqlx migrate rollup` generates the files and then runs the check. `sqlx migrate rollup check` runs the check alone. The scratch databases are created and dropped through `MigrateDatabase`.
+`sqlx migrate rollup` generates the baseline files and then runs the check, and `sqlx migrate rollup check` runs only the check. Both create and drop their scratch databases through `MigrateDatabase`.
 
-**Three parts, in load order:** schema, then seed rows, then indexes, constraints and triggers.
-- **Seed rows.** Database A starts empty, so every row in it was inserted by the migrations themselves: that's the seed data.
-- **Load order.** Rows load before constraints, so foreign-key order never matters.
+The baseline has three files, in the order they load: schema, then seed rows, then indexes, constraints and triggers. Database A starts empty, so every row in it was inserted by the migrations themselves, and that is our seed data. Rows load before constraints, so we don't need to care about foreign-key order.
 
-**How each driver reads its schema.** Core defines `MigrateDatabase::dump_database`. The `Any` driver forwards it through `AnyMigrateDatabase` ([`driver.rs` L66-L79](https://github.com/transact-rs/sqlx/blob/8d44fea7e6dc80c91b4b7811f269bd38818b19e3/sqlx-core/src/any/driver.rs#L66-L79)), which is how the CLI reaches it.
+Each driver reads its own schema through a new `MigrateDatabase::dump_database` method. The `Any` driver forwards it through `AnyMigrateDatabase` ([`driver.rs` L66-L79](https://github.com/transact-rs/sqlx/blob/8d44fea7e6dc80c91b4b7811f269bd38818b19e3/sqlx-core/src/any/driver.rs#L66-L79)), and this is how the CLI reaches it.
 
 | Driver | Source | Handling |
 |---|---|---|
-| sqlx-postgres | `pg_dump --dbname=<URL> --no-owner --column-inserts --exclude-table=<configured table-name> --section=pre-data\|data\|post-data` | see below |
-| sqlx-mysql | `SHOW CREATE TABLE/VIEW/TRIGGER/PROCEDURE/FUNCTION` and `SELECT`, in-process | `SHOW CREATE TABLE` keeps foreign keys inline, so the schema and data parts run under `SET FOREIGN_KEY_CHECKS=0`; `AUTO_INCREMENT=n` and `DEFINER=` clauses are removed; DDL commits implicitly, so a MySQL baseline is not atomic |
-| sqlx-sqlite | `sqlite_master.sql` and `SELECT`, in-process | `sqlite_*` tables and virtual-table shadow tables (`PRAGMA table_list` type `shadow`) are skipped; `sqlite_sequence` rows are written so `AUTOINCREMENT` counters match |
-| Other drivers | Their own choice | The default body returns `MigrateError::DumpNotSupported` |
+| sqlx-postgres | `pg_dump --dbname=<URL> --no-owner --column-inserts --exclude-table=<configured table-name> --section=pre-data\|data\|post-data` | See below |
+| sqlx-mysql | `SHOW CREATE TABLE/VIEW/TRIGGER/PROCEDURE/FUNCTION` and `SELECT`, in-process | `SHOW CREATE TABLE` keeps foreign keys inline, so the schema and data files run with `SET FOREIGN_KEY_CHECKS=0`. `AUTO_INCREMENT=n` and `DEFINER=` clauses are removed. MySQL commits DDL implicitly, so the baseline is not atomic there |
+| sqlx-sqlite | `sqlite_master.sql` and `SELECT`, in-process | Skips `sqlite_*` tables and virtual-table shadow tables (`PRAGMA table_list` type `shadow`). Writes `sqlite_sequence` rows so `AUTOINCREMENT` counters match |
+| Other drivers | Up to the driver | The default returns `MigrateError::DumpNotSupported` |
 
-**Postgres output rewritten so sqlx can run it inside its transaction:**
+For Postgres we call `pg_dump` and change its output so sqlx can run it inside a migration transaction:
 
-| Concern | Handling |
+| Case | What we do |
 |---|---|
-| Binary missing or too old | Check that it exists and that its major version is at least the server's; otherwise stop, naming the path |
-| TLS and other connection options | The full connection URL goes to `--dbname`; tested with the `client-cert` setup |
-| Failures | A non-zero exit stops the command, with `pg_dump`'s stderr shown unchanged |
-| `\restrict`, `\unrestrict` (15.14, 16.10 and 17.6 onward) and version comments | Removed |
-| Session `SET` statements | Rewritten to `SET LOCAL` |
-| `set_config('search_path', '', false)` | `pg_dump` empties `search_path` for the whole session, which breaks apps that set a per-tenant `search_path` when they connect. Each file saves the current value (`set_config('sqlx.saved_search_path', current_setting('search_path'), true)`), empties it only inside its own transaction (`set_config('search_path', '', true)`), and restores it at the end |
+| `pg_dump` is missing or too old | Check that it exists and its major version is at least the server's, otherwise stop and show the path |
+| TLS and other connection options | Pass the full connection URL to `--dbname`, tested with the `client-cert` setup |
+| `pg_dump` fails | Stop and show its stderr as is |
+| `\restrict`, `\unrestrict` (15.14, 16.10 and 17.6 onward) and version comments | Remove them |
+| Session `SET` statements | Change them to `SET LOCAL` |
+| `set_config('search_path', '', false)` | `pg_dump` empties `search_path` for the whole session, and this breaks apps that set a per-tenant `search_path` when they connect. Each file saves the current value (`set_config('sqlx.saved_search_path', current_setting('search_path'), true)`), empties it only inside its own transaction (`set_config('search_path', '', true)`) and restores it at the end |
 
-**The check** compares the two databases object by object (kind, schema, name, definition) and row by row. Postgres reprints some expressions after a restore, such as equivalent `CHECK` constraints. A definition that differs only in printing can be accepted by listing the object in an `accept` line in `BASELINE`, which keeps the accepted differences visible in review.
+The check compares the two databases object by object (kind, schema, name, definition) and row by row. Postgres prints some expressions differently after a restore, for example some `CHECK` constraints. If a definition differs only in how it's printed, it can be accepted with an `accept` line in `BASELINE`, so reviewers can see every accepted difference.
 
-**Reported to the author, left for them to resolve:**
+Some cases we can only report, and the author has to resolve them:
 
 | Case | Why |
 |---|---|
-| Seed values computed from `now()` | The dump freezes them at generation time |
-| Unique indexes whose creation order matters | `pg_dump` recreates them in name order. When a row breaks two unique indexes, Postgres reports the first one, so an app that maps index names to error messages may show a different error |
-| Retired files containing `CREATE ROLE`, `CREATE TABLESPACE`, `ALTER DATABASE … SET` or `ALTER SYSTEM` | Objects and settings outside the database are not in a database dump; the generator scans for these statements and lists the files |
+| Seed values computed from `now()` | The dump freezes them at the time it was generated |
+| Unique indexes where creation order matters | `pg_dump` recreates them in name order. When a row breaks two unique indexes, Postgres reports the first one, so an app that maps index names to error messages may show a different error |
+| Old files with `CREATE ROLE`, `CREATE TABLESPACE`, `ALTER DATABASE … SET` or `ALTER SYSTEM` | These objects and settings live outside the database, so a database dump doesn't have them. The generator looks for these statements and lists the files |
 
 ## API
 
@@ -268,9 +261,9 @@ flowchart LR
 
 ## Open questions
 
-1. A keep-rows mode, for teams whose policy forbids deleting history rows: existing rows stay, and the baseline is recorded with `skip`.
-2. Names. `.old/` and `BASELINE`, or a folder without a leading dot: some Docker contexts and packaging rules drop dot-folders.
-3. Whether `require-rollup-check` becomes the default once the dump code is proven.
-4. One baseline file per database object instead of three files in load order.
+1. A keep-rows mode for teams whose policy doesn't allow deleting history rows. Existing rows would stay and the baseline would be recorded with `skip`.
+2. Naming. Should it be `.old/` and `BASELINE`, or a folder without a leading dot? Some Docker contexts and packaging rules drop dot-folders.
+3. Should `require-rollup-check` become the default once the dump code is proven?
+4. Should there be one baseline file per database object instead of three files in load order?
 5. Chained rollups (decision 7).
-6. Whether a non-atomic MySQL baseline is acceptable, or MySQL should apply the baseline as one file per statement group so a failure is resumable.
+6. Is a non-atomic MySQL baseline acceptable, or should MySQL apply the baseline as one file per group of statements, so a failure can be resumed?
