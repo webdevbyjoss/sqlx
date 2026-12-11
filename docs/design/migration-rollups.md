@@ -19,18 +19,7 @@ A rollup replaces a long run of migrations with a few baseline files that build 
 
 ## Problem
 
-- `migrations/` grows without bound.
-- A fresh database replays every migration. It alters tables that a later migration drops, and runs data fixes that find nothing to fix in an empty database. Test databases created by `#[sqlx::test]` pay this cost on every run.
-- sqlx cannot consolidate migrations:
-  - `_sqlx_migrations` stores a checksum per applied file ([`migration.rs` L86-L88](https://github.com/transact-rs/sqlx/blob/8d44fea7e6dc80c91b4b7811f269bd38818b19e3/sqlx-core/src/migrate/migration.rs#L86-L88));
-  - deleting a file fails with `VersionMissing` ([`migrator.rs` L363-L380](https://github.com/transact-rs/sqlx/blob/8d44fea7e6dc80c91b4b7811f269bd38818b19e3/sqlx-core/src/migrate/migrator.rs#L363-L380));
-  - editing one fails with `VersionMismatch`.
-- Today's workarounds:
-  - editing `_sqlx_migrations` by hand ([discussion 4456](https://github.com/transact-rs/sqlx/discussions/4456));
-  - dropping the table ([discussion 2431](https://github.com/transact-rs/sqlx/discussions/2431));
-  - wrapper code around `migrate!()` ([eros-engine#457](https://github.com/etherfunlab/eros-engine/pull/457), [forge#500](https://github.com/forgepkg/forge/pull/500)).
-
-  None of them checks that a database actually ran every migration being removed; some simply refuse older databases.
+Every fresh database, each `#[sqlx::test]` database included, replays the whole migration history, and that history only grows. sqlx has no way to consolidate it: deleting an applied file fails with `VersionMissing` and editing one fails with `VersionMismatch` ([`migrator.rs` L363-L380](https://github.com/transact-rs/sqlx/blob/8d44fea7e6dc80c91b4b7811f269bd38818b19e3/sqlx-core/src/migrate/migrator.rs#L363-L380)). Today's workarounds, editing `_sqlx_migrations` by hand ([discussion 4456](https://github.com/transact-rs/sqlx/discussions/4456)) or dropping it ([discussion 2431](https://github.com/transact-rs/sqlx/discussions/2431)), never check that a database actually ran the migrations being removed.
 
 ## Layout
 
