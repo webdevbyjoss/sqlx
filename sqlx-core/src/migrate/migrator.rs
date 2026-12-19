@@ -1,4 +1,5 @@
 use crate::acquire::Acquire;
+use crate::migrate::source::{resolve_rollup_blocking, ResolveConfig};
 use crate::migrate::{AppliedMigration, Migrate, MigrateError, Migration, MigrationSource};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -28,6 +29,13 @@ pub struct Migrator {
 
     #[doc(hidden)]
     pub create_schemas: Cow<'static, [Cow<'static, str>]>,
+
+    // Migrations replaced by a rollup, from `migrations/.old/`.
+    #[doc(hidden)]
+    pub old_migrations: Cow<'static, [Migration]>,
+    // The text of `migrations/.old/BASELINE`.
+    #[doc(hidden)]
+    pub baseline: Option<Cow<'static, str>>,
 }
 
 impl Migrator {
@@ -39,6 +47,8 @@ impl Migrator {
         locking: true,
         table_name: Cow::Borrowed("_sqlx_migrations"),
         create_schemas: Cow::Borrowed(&[]),
+        old_migrations: Cow::Borrowed(&[]),
+        baseline: None,
     };
 
     /// Creates a new instance with the given source.
@@ -59,14 +69,45 @@ impl Migrator {
     /// # }
     /// ```
     /// See [MigrationSource] for details on structure of the `./migrations` directory.
+    ///
+    /// A path source also reads a rollup from `.old/` in that directory.
     pub async fn new<'s, S>(source: S) -> Result<Self, MigrateError>
     where
         S: MigrationSource<'s>,
     {
-        Ok(Self {
+        let dir = source.dir();
+        let mut migrator = Self {
             migrations: Cow::Owned(source.resolve().await.map_err(MigrateError::Source)?),
             ..Self::DEFAULT
-        })
+        };
+        if let Some(dir) = dir {
+            let rollup = crate::rt::spawn_blocking(move || {
+                resolve_rollup_blocking(&dir, &ResolveConfig::new())
+            })
+            .await
+            .map_err(|e| MigrateError::Source(e.into()))?;
+            if let Some(rollup) = rollup {
+                migrator.set_rollup(
+                    rollup.old.into_iter().map(|(m, _)| m).collect(),
+                    rollup.baseline,
+                );
+            }
+        }
+        Ok(migrator)
+    }
+
+    /// Set the migrations a rollup replaced and the text of its `BASELINE`.
+    ///
+    /// [`Self::new()`] does this for a path source; use it with other sources.
+    pub fn set_rollup(
+        &mut self,
+        mut old: Vec<Migration>,
+        baseline: impl Into<Cow<'static, str>>,
+    ) -> &mut Self {
+        old.sort();
+        self.old_migrations = Cow::Owned(old);
+        self.baseline = Some(baseline.into());
+        self
     }
 
     /// Creates a new instance with the given migrations.
@@ -233,6 +274,8 @@ impl Migrator {
     where
         C: Migrate,
     {
+        let baseline = self.check_rollup(false)?;
+
         // lock the database for exclusive access by the migrator
         if self.locking {
             conn.lock().await?;
@@ -251,7 +294,17 @@ impl Migrator {
             return Err(MigrateError::Dirty(version));
         }
 
-        let applied_migrations = conn.list_applied_migrations(&self.table_name).await?;
+        let mut applied_migrations = conn.list_applied_migrations(&self.table_name).await?;
+
+        // a database still on the history a rollup replaced skips the baseline until converted
+        let mut old_threshold = None;
+        if let Some(baseline) = &baseline {
+            if let Some(plan) = self.plan_rollup(baseline, &applied_migrations, target)? {
+                old_threshold = (!plan.convert).then(|| baseline.threshold());
+                applied_migrations = self.apply_rollup(conn, baseline, plan, skip).await?;
+            }
+        }
+
         validate_applied_migrations(&applied_migrations, self)?;
 
         let applied_migrations: HashMap<_, _> = applied_migrations
@@ -265,7 +318,9 @@ impl Migrator {
                 break;
             }
 
-            if migration.migration_type.is_down_migration() {
+            if migration.migration_type.is_down_migration()
+                || old_threshold.is_some_and(|t| migration.version <= t)
+            {
                 continue;
             }
 
@@ -316,6 +371,12 @@ impl Migrator {
         A: Acquire<'a>,
         <A::Connection as Deref>::Target: Migrate,
     {
+        // never revert below a rollup's baseline; 0 or less means down to it
+        let floor = self.baseline()?.map_or(i64::MIN, |b| b.threshold());
+        if target > 0 && target < floor {
+            return Err(MigrateError::RevertPastRollup(target));
+        }
+
         let mut conn = migrator.acquire().await?;
 
         // lock the database for exclusive access by the migrator
@@ -345,7 +406,7 @@ impl Migrator {
             .rev()
             .filter(|m| m.migration_type.is_down_migration())
             .filter(|m| applied_migrations.contains_key(&m.version))
-            .filter(|m| m.version > target)
+            .filter(|m| m.version > std::cmp::max(target, floor))
         {
             conn.revert(&self.table_name, migration).await?;
         }
@@ -368,7 +429,11 @@ fn validate_applied_migrations(
         return Ok(());
     }
 
-    let migrations: HashSet<_> = migrator.iter().map(|m| m.version).collect();
+    let migrations: HashSet<_> = migrator
+        .iter()
+        .chain(migrator.old_migrations.iter())
+        .map(|m| m.version)
+        .collect();
 
     for applied_migration in applied_migrations {
         if !migrations.contains(&applied_migration.version) {

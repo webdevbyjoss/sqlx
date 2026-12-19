@@ -131,6 +131,20 @@ pub struct Config {
     /// ```
     pub unrecognized_sql_files: UnrecognizedSqlFiles,
 
+    /// Refuse a rollup baseline file whose checksum is not in `migrations/.old/BASELINE`.
+    ///
+    /// The checksums are written only by a passing `sqlx migrate rollup check`, so editing a
+    /// baseline file after the check fails `sqlx::migrate!()` and `sqlx migrate run` until
+    /// the check passes again.
+    ///
+    /// ### Example
+    /// `sqlx.toml`:
+    /// ```toml
+    /// [migrate]
+    /// require-rollup-check = true
+    /// ```
+    pub require_rollup_check: bool,
+
     /// Specify default options for new migrations created with `sqlx migrate add`.
     pub defaults: MigrationDefaults,
 }

@@ -22,6 +22,26 @@ pub trait MigrateDatabase {
     fn force_drop_database(_url: &str) -> impl Future<Output = Result<(), Error>> + Send + '_ {
         async { Err(MigrateError::ForceNotSupported)? }
     }
+
+    /// Dump the database in url as SQL that rebuilds it, leaving out the migrations table.
+    /// Used by `sqlx migrate rollup` to write a baseline.
+    fn dump_database<'a>(
+        _url: &'a str,
+        _table_name: &'a str,
+    ) -> impl Future<Output = Result<Dump, Error>> + Send + 'a {
+        async { Err(MigrateError::DumpNotSupported)? }
+    }
+}
+
+/// A database dumped in three parts, in load order.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Dump {
+    /// Extensions, types, tables, views and functions.
+    pub schema: String,
+    /// Rows, as `INSERT` statements.
+    pub data: String,
+    /// Indexes, constraints and triggers.
+    pub post_data: String,
 }
 
 // 'e = Executor
@@ -86,5 +106,16 @@ pub trait Migrate {
         _migration: &'e Migration,
     ) -> BoxFuture<'e, Result<(), MigrateError>> {
         Box::pin(async move { Err(MigrateError::SkipNotSupported()) })
+    }
+
+    // in one transaction, delete the rows of `old_versions` and record `baseline` as applied;
+    // returns false, changing nothing, if fewer rows than `old_versions` were found
+    fn convert_rollup<'e>(
+        &'e mut self,
+        _table_name: &'e str,
+        _old_versions: &'e [i64],
+        _baseline: &'e [Migration],
+    ) -> BoxFuture<'e, Result<bool, MigrateError>> {
+        Box::pin(async move { Err(MigrateError::RollupNotSupported) })
     }
 }

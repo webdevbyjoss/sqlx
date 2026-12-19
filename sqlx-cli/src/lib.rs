@@ -27,7 +27,10 @@ use futures_util::TryFutureExt;
 use sqlx::AnyConnection;
 use tokio::{select, signal};
 
-use crate::opt::{Command, ConnectOpts, DatabaseCommand, MigrateCommand, OverrideCommand};
+use crate::opt::{
+    Command, ConnectOpts, DatabaseCommand, MigrateCommand, OverrideCommand, RollupCheck,
+};
+use anyhow::Context;
 
 pub mod database;
 pub mod metadata;
@@ -159,6 +162,21 @@ async fn do_run(opt: Opt) -> anyhow::Result<()> {
                 connect_opts.populate_db_url(&config)?;
 
                 migrate::info(&config, &source, &connect_opts).await?
+            }
+            MigrateCommand::Rollup {
+                check,
+                opts,
+                through,
+                start,
+            } => {
+                let (opts, through) = match check {
+                    Some(RollupCheck::Check(opts)) => (opts, None),
+                    None => (opts, Some(through.context("--through is required")?)),
+                };
+                let config = opts.config.load_config().await?;
+                let mut connect_opts = opts.connect_opts;
+                connect_opts.populate_db_url(&config)?;
+                migrate::rollup(&config, &opts.source, &connect_opts, through, start).await?
             }
             MigrateCommand::BuildScript {
                 source,

@@ -1,3 +1,4 @@
+use std::process::Command;
 use std::str::FromStr;
 use std::time::Duration;
 use std::time::Instant;
@@ -5,7 +6,7 @@ use std::time::Instant;
 use futures_core::future::BoxFuture;
 
 pub(crate) use sqlx_core::migrate::MigrateError;
-pub(crate) use sqlx_core::migrate::{AppliedMigration, Migration};
+pub(crate) use sqlx_core::migrate::{AppliedMigration, Dump, Migration};
 pub(crate) use sqlx_core::migrate::{Migrate, MigrateDatabase};
 use sqlx_core::sql_str::AssertSqlSafe;
 
@@ -101,6 +102,71 @@ impl MigrateDatabase for Postgres {
 
         Self::drop_database(url).await
     }
+
+    async fn dump_database(url: &str, table_name: &str) -> Result<Dump, Error> {
+        let (url, table_name) = (url.to_owned(), table_name.to_owned());
+        sqlx_core::rt::spawn_blocking(move || {
+            // pg_dump itself refuses a server newer than its own major version
+            let section = |name: &str| -> Result<String, Error> {
+                let out = Command::new("pg_dump")
+                    .args(["--no-owner", "--column-inserts"])
+                    .arg(format!("--exclude-table={table_name}"))
+                    .arg(format!("--section={name}"))
+                    .arg(format!("--dbname={url}"))
+                    .output()
+                    .map_err(|e| {
+                        Error::Configuration(format!("cannot run `pg_dump`: {e}").into())
+                    })?;
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+                    return Err(Error::Configuration(stderr.into()));
+                }
+                Ok(for_migration(&String::from_utf8_lossy(&out.stdout)))
+            };
+            Ok(Dump {
+                schema: section("pre-data")?,
+                data: section("data")?,
+                post_data: section("post-data")?,
+            })
+        })
+        .await
+    }
+}
+
+/// Rewrite `pg_dump` output to run inside a migration's transaction: session settings become
+/// transaction-local, and the `search_path` it empties is restored before sqlx records the
+/// migration in its table.
+fn for_migration(dump: &str) -> String {
+    let mut sql = String::new();
+    let mut restore = false;
+    for line in dump.lines() {
+        if line.starts_with("--")
+            || line.starts_with("\\restrict")
+            || line.starts_with("\\unrestrict")
+        {
+            continue;
+        }
+        // one blank line between statements
+        if line.is_empty() && (sql.is_empty() || sql.ends_with("\n\n")) {
+            continue;
+        }
+        if line == "SELECT pg_catalog.set_config('search_path', '', false);" {
+            sql.push_str("SELECT pg_catalog.set_config('sqlx.saved_search_path', current_setting('search_path'), true);\n");
+            sql.push_str("SELECT pg_catalog.set_config('search_path', '', true);\n");
+            restore = true;
+        } else if let Some(setting) = line.strip_prefix("SET ") {
+            sql.push_str("SET LOCAL ");
+            sql.push_str(setting);
+            sql.push('\n');
+        } else {
+            sql.push_str(line);
+            sql.push('\n');
+        }
+    }
+    if restore {
+        sql.push_str("SELECT pg_catalog.set_config('search_path', current_setting('sqlx.saved_search_path'), true);\n");
+    }
+    sql
 }
 
 impl Migrate for PgConnection {
@@ -308,6 +374,34 @@ CREATE TABLE IF NOT EXISTS {table_name} (
             .execute(self)
             .await?;
             Ok(())
+        })
+    }
+
+    fn convert_rollup<'e>(
+        &'e mut self,
+        table_name: &'e str,
+        old_versions: &'e [i64],
+        baseline: &'e [Migration],
+    ) -> BoxFuture<'e, Result<bool, MigrateError>> {
+        Box::pin(async move {
+            let mut tx = self.begin().await?;
+            let versions: Vec<String> = old_versions.iter().map(i64::to_string).collect();
+            let deleted = tx
+                .execute(AssertSqlSafe(format!(
+                    "DELETE FROM {table_name} WHERE version IN ({})",
+                    versions.join(", ")
+                )))
+                .await?
+                .rows_affected();
+            // another process converted or changed the history first; dropping `tx` rolls back
+            if deleted != old_versions.len() as u64 {
+                return Ok(false);
+            }
+            for migration in baseline {
+                Migrate::skip(&mut *tx, table_name, migration).await?;
+            }
+            tx.commit().await?;
+            Ok(true)
         })
     }
 }

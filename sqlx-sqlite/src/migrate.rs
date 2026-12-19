@@ -3,7 +3,7 @@ use crate::error::Error;
 use crate::executor::Executor;
 use crate::fs;
 use crate::migrate::MigrateError;
-use crate::migrate::{AppliedMigration, Migration};
+use crate::migrate::{AppliedMigration, Dump, Migration};
 use crate::migrate::{Migrate, MigrateDatabase};
 use crate::query::query;
 use crate::query_as::query_as;
@@ -56,6 +56,71 @@ impl MigrateDatabase for Sqlite {
         }
 
         Ok(())
+    }
+
+    async fn dump_database(url: &str, table_name: &str) -> Result<Dump, Error> {
+        let mut conn = SqliteConnectOptions::from_str(url)?.connect().await?;
+        // rows load before the indexes and triggers; foreign keys are checked at commit
+        let mut dump = Dump {
+            data: "PRAGMA defer_foreign_keys = ON;\n".into(),
+            ..Dump::default()
+        };
+
+        // the tables behind a virtual table (e.g. FTS) are rebuilt by the virtual table itself
+        let shadow: Vec<String> =
+            query_scalar("SELECT name FROM pragma_table_list WHERE type = 'shadow'")
+                .fetch_all(&mut conn)
+                .await?;
+        let objects: Vec<(String, String, String)> = query_as(
+            "SELECT type, name, sql FROM sqlite_master \
+             WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY rowid",
+        )
+        .fetch_all(&mut conn)
+        .await?;
+
+        for (kind, name, sql) in objects {
+            if name == table_name || shadow.contains(&name) {
+                continue;
+            }
+            match &*kind {
+                "table" | "view" => dump.schema += &format!("{sql};\n"),
+                _ => dump.post_data += &format!("{sql};\n"),
+            }
+            if kind != "table" || sql.starts_with("CREATE VIRTUAL") {
+                continue;
+            }
+            let columns: Vec<String> = query_scalar("SELECT name FROM pragma_table_info(?1)")
+                .bind(&name)
+                .fetch_all(&mut conn)
+                .await?;
+            let quoted: Vec<String> = columns.iter().map(|c| format!("quote(\"{c}\")")).collect();
+            let names: Vec<String> = columns.iter().map(|c| format!("\"{c}\"")).collect();
+            let rows: Vec<String> = query_scalar(AssertSqlSafe(format!(
+                "SELECT {} FROM \"{name}\"",
+                quoted.join(" || ', ' || ")
+            )))
+            .fetch_all(&mut conn)
+            .await?;
+            for row in rows {
+                dump.data += &format!(
+                    "INSERT INTO \"{name}\" ({}) VALUES ({row});\n",
+                    names.join(", ")
+                );
+            }
+        }
+
+        // `AUTOINCREMENT` counters; the table exists only once one is used
+        let sequences: Vec<(String, i64)> = query_as("SELECT name, seq FROM sqlite_sequence")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap_or_default();
+        for (name, seq) in sequences.into_iter().filter(|s| s.0 != table_name) {
+            dump.data +=
+                &format!("UPDATE sqlite_sequence SET seq = {seq} WHERE name = '{name}';\n");
+        }
+
+        conn.close().await?;
+        Ok(dump)
     }
 }
 
@@ -242,6 +307,34 @@ CREATE TABLE IF NOT EXISTS {table_name} (
             .await?;
 
             Ok(())
+        })
+    }
+
+    fn convert_rollup<'e>(
+        &'e mut self,
+        table_name: &'e str,
+        old_versions: &'e [i64],
+        baseline: &'e [Migration],
+    ) -> BoxFuture<'e, Result<bool, MigrateError>> {
+        Box::pin(async move {
+            let mut tx = self.begin().await?;
+            let versions: Vec<String> = old_versions.iter().map(i64::to_string).collect();
+            let deleted = tx
+                .execute(AssertSqlSafe(format!(
+                    "DELETE FROM {table_name} WHERE version IN ({})",
+                    versions.join(", ")
+                )))
+                .await?
+                .rows_affected();
+            // another process converted or changed the history first; dropping `tx` rolls back
+            if deleted != old_versions.len() as u64 {
+                return Ok(false);
+            }
+            for migration in baseline {
+                Migrate::skip(&mut *tx, table_name, migration).await?;
+            }
+            tx.commit().await?;
+            Ok(true)
         })
     }
 }

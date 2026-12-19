@@ -45,4 +45,22 @@ pub enum MigrateError {
 
     #[error("database driver does not support skipping migrations")]
     SkipNotSupported(),
+
+    #[error("database driver does not support migration rollups")]
+    RollupNotSupported,
+
+    #[error("database driver does not support dumping a database")]
+    DumpNotSupported,
+
+    #[error("migration {0} is at or below the rollup threshold but is not listed in BASELINE")]
+    RollupStray(i64),
+
+    #[error("baseline migration {0} has no matching checksum in BASELINE; run `sqlx migrate rollup check`")]
+    RollupUnchecked(i64),
+
+    #[error("target version {0} is below the rollup threshold of a database that has not been converted yet")]
+    RollupTargetBelowThreshold(i64),
+
+    #[error("cannot revert to version {0}: it is below the rollup threshold")]
+    RevertPastRollup(i64),
 }
