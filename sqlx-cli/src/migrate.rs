@@ -528,6 +528,8 @@ pub async fn rollup(
     let old_dir = dir.join(".old");
     let url = connect_opts.expect_db_url()?;
 
+    // the dump of `.old/` written as the baseline is the one the check compares against
+    let mut old_dump = None;
     if let Some(through) = through {
         anyhow::ensure!(
             !old_dir.exists(),
@@ -550,7 +552,7 @@ pub async fn rollup(
             );
         }
 
-        let dump = scratch_dump(config, url, "a", old).await?;
+        let dump = old_dump.insert(scratch_dump(config, url, "a", old).await?);
 
         fs::create_dir(&old_dir)?;
         for (migration, path) in
@@ -564,9 +566,9 @@ pub async fn rollup(
             }
         }
         let parts = [
-            ("schema", dump.schema),
-            ("seed", dump.data),
-            ("constraints", dump.post_data),
+            ("schema", &dump.schema),
+            ("seed", &dump.data),
+            ("constraints", &dump.post_data),
         ];
         for (version, (name, sql)) in (start..).zip(parts) {
             let path = dir.join(format!("{version}_{name}.sql"));
@@ -596,7 +598,10 @@ pub async fn rollup(
         .cloned()
         .collect();
 
-    let old = scratch_dump(config, url, "a", migrator.old_migrations.to_vec()).await?;
+    let old = match old_dump {
+        Some(dump) => dump,
+        None => scratch_dump(config, url, "a", migrator.old_migrations.to_vec()).await?,
+    };
     let new = scratch_dump(config, url, "b", files.clone()).await?;
     let diff = dump_diff(&old, &new, &baseline.accept);
     if !diff.is_empty() {

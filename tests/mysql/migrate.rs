@@ -1,4 +1,4 @@
-use sqlx::migrate::{MigrateError, Migrator};
+use sqlx::migrate::{Migrate, MigrateError, Migrator};
 use sqlx::mysql::{MySql, MySqlConnection};
 use sqlx::pool::PoolConnection;
 use sqlx::Executor;
@@ -157,6 +157,14 @@ async fn rollup_converts(mut conn: PoolConnection<MySql>) -> anyhow::Result<()> 
         .await?
         .get(0);
     assert_eq!(users, 1);
+
+    // converting again finds no old rows, as when another process converted first
+    assert!(
+        !conn
+            .convert_rollup("_sqlx_migrations", &[10, 11], &[])
+            .await?
+    );
+    assert_eq!(versions(&mut conn).await?, [1, 2, 3, 20]);
 
     // never below the baseline
     let err = migrator.undo(&mut conn, 2).await.unwrap_err();

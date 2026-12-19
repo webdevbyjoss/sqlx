@@ -104,39 +104,19 @@ impl MigrateDatabase for Postgres {
     }
 
     async fn dump_database(url: &str, table_name: &str) -> Result<Dump, Error> {
-        let mut conn = PgConnectOptions::from_str(url)?.connect().await?;
-        let server: String = query_scalar("SELECT current_setting('server_version_num')")
-            .fetch_one(&mut conn)
-            .await?;
-        conn.close().await?;
-
         let (url, table_name) = (url.to_owned(), table_name.to_owned());
         sqlx_core::rt::spawn_blocking(move || {
-            let server = server.parse::<u32>().unwrap_or(0) / 10000;
-            let version = Command::new("pg_dump")
-                .arg("--version")
-                .output()
-                .map_err(|e| {
-                    Error::Configuration(format!("cannot run `pg_dump` from PATH: {e}").into())
-                })?;
-            // "pg_dump (PostgreSQL) 17.6"
-            let major = String::from_utf8_lossy(&version.stdout)
-                .split_whitespace()
-                .find_map(|word| word.split('.').next()?.parse::<u32>().ok())
-                .unwrap_or(0);
-            if major < server {
-                return Err(Error::Configuration(
-                    format!("`pg_dump` {major} is older than the server ({server})").into(),
-                ));
-            }
-
+            // pg_dump itself refuses a server newer than its own major version
             let section = |name: &str| -> Result<String, Error> {
                 let out = Command::new("pg_dump")
                     .args(["--no-owner", "--column-inserts"])
                     .arg(format!("--exclude-table={table_name}"))
                     .arg(format!("--section={name}"))
                     .arg(format!("--dbname={url}"))
-                    .output()?;
+                    .output()
+                    .map_err(|e| {
+                        Error::Configuration(format!("cannot run `pg_dump`: {e}").into())
+                    })?;
                 if !out.status.success() {
                     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
                     return Err(Error::Configuration(stderr.into()));
