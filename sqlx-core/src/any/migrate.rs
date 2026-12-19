@@ -1,7 +1,7 @@
 use crate::any::driver;
 use crate::any::{Any, AnyConnection};
 use crate::error::Error;
-use crate::migrate::{AppliedMigration, Migrate, MigrateDatabase, MigrateError, Migration};
+use crate::migrate::{AppliedMigration, Dump, Migrate, MigrateDatabase, MigrateError, Migration};
 use futures_core::future::BoxFuture;
 use std::time::Duration;
 
@@ -31,6 +31,13 @@ impl MigrateDatabase for Any {
         driver::from_url_str(url)?
             .get_migrate_database()?
             .force_drop_database(url)
+            .await
+    }
+
+    async fn dump_database(url: &str, table_name: &str) -> Result<Dump, Error> {
+        driver::from_url_str(url)?
+            .get_migrate_database()?
+            .dump_database(url, table_name)
             .await
     }
 }
@@ -106,5 +113,18 @@ impl Migrate for AnyConnection {
         migration: &'e Migration,
     ) -> BoxFuture<'e, Result<(), MigrateError>> {
         Box::pin(async { self.get_migrate()?.skip(table_name, migration).await })
+    }
+
+    fn convert_rollup<'e>(
+        &'e mut self,
+        table_name: &'e str,
+        old_versions: &'e [i64],
+        baseline: &'e [Migration],
+    ) -> BoxFuture<'e, Result<bool, MigrateError>> {
+        Box::pin(async {
+            self.get_migrate()?
+                .convert_rollup(table_name, old_versions, baseline)
+                .await
+        })
     }
 }

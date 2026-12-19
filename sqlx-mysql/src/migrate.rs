@@ -13,6 +13,7 @@ use crate::query::query;
 use crate::query_as::query_as;
 use crate::query_scalar::query_scalar;
 use crate::{MySql, MySqlConnectOptions, MySqlConnection};
+use sqlx_core::row::Row;
 
 fn parse_for_maintenance(url: &str) -> Result<(MySqlConnectOptions, String), Error> {
     let mut options = MySqlConnectOptions::from_str(url)?;
@@ -69,6 +70,108 @@ impl MigrateDatabase for MySql {
 
         Ok(())
     }
+
+    async fn dump_database(url: &str, table_name: &str) -> Result<Dump, Error> {
+        let mut conn = MySqlConnectOptions::from_str(url)?.connect().await?;
+        // foreign keys are inline in `SHOW CREATE TABLE`, so tables and rows load unchecked
+        let mut dump = Dump {
+            schema: "SET FOREIGN_KEY_CHECKS = 0;\n".into(),
+            data: "SET FOREIGN_KEY_CHECKS = 0;\n".into(),
+            post_data: String::new(),
+        };
+        let show = |sql: String| query(AssertSqlSafe(sql));
+
+        let tables: Vec<(String, String)> = query_as(
+            "SELECT CAST(table_name AS CHAR), CAST(table_type AS CHAR) FROM information_schema.tables \
+             WHERE table_schema = DATABASE() ORDER BY 2, 1",
+        )
+        .fetch_all(&mut conn)
+        .await?;
+        let mut views = String::new();
+        for (name, kind) in tables.iter().filter(|t| t.0 != table_name) {
+            if kind == "VIEW" {
+                let row = show(format!("SHOW CREATE VIEW `{name}`"))
+                    .fetch_one(&mut conn)
+                    .await?;
+                views += &format!("{};\n", without(&row.try_get::<String, _>(1)?, "DEFINER="));
+                continue;
+            }
+            let row = show(format!("SHOW CREATE TABLE `{name}`"))
+                .fetch_one(&mut conn)
+                .await?;
+            dump.schema += &format!(
+                "{};\n",
+                without(&row.try_get::<String, _>(1)?, " AUTO_INCREMENT=")
+            );
+
+            let columns: Vec<String> = query_scalar(
+                "SELECT CAST(column_name AS CHAR) FROM information_schema.columns \
+                 WHERE table_schema = DATABASE() AND table_name = ? AND extra NOT LIKE '%GENERATED%' \
+                 ORDER BY ordinal_position",
+            )
+            .bind(name)
+            .fetch_all(&mut conn)
+            .await?;
+            let quoted: Vec<String> = columns.iter().map(|c| format!("QUOTE(`{c}`)")).collect();
+            let names: Vec<String> = columns.iter().map(|c| format!("`{c}`")).collect();
+            let rows: Vec<String> = query_scalar(AssertSqlSafe(format!(
+                "SELECT CAST(CONCAT_WS(', ', {}) AS CHAR) FROM `{name}`",
+                quoted.join(", ")
+            )))
+            .fetch_all(&mut conn)
+            .await?;
+            for row in rows {
+                dump.data += &format!(
+                    "INSERT INTO `{name}` ({}) VALUES ({row});\n",
+                    names.join(", ")
+                );
+            }
+        }
+
+        let routines: Vec<(String, String)> = query_as(
+            "SELECT CAST(routine_type AS CHAR), CAST(routine_name AS CHAR) FROM information_schema.routines \
+             WHERE routine_schema = DATABASE() ORDER BY 2",
+        )
+        .fetch_all(&mut conn)
+        .await?;
+        for (kind, name) in routines {
+            let row = show(format!("SHOW CREATE {kind} `{name}`"))
+                .fetch_one(&mut conn)
+                .await?;
+            dump.schema += &format!("{};\n", without(&row.try_get::<String, _>(2)?, "DEFINER="));
+        }
+        dump.schema += &views;
+        dump.schema += "SET FOREIGN_KEY_CHECKS = 1;\n";
+        dump.data += "SET FOREIGN_KEY_CHECKS = 1;\n";
+
+        let triggers: Vec<String> = query_scalar(
+            "SELECT CAST(trigger_name AS CHAR) FROM information_schema.triggers \
+             WHERE trigger_schema = DATABASE() ORDER BY 1",
+        )
+        .fetch_all(&mut conn)
+        .await?;
+        for name in triggers {
+            let row = show(format!("SHOW CREATE TRIGGER `{name}`"))
+                .fetch_one(&mut conn)
+                .await?;
+            dump.post_data += &format!("{};\n", without(&row.try_get::<String, _>(2)?, "DEFINER="));
+        }
+
+        conn.close().await?;
+        Ok(dump)
+    }
+}
+
+/// Remove the first `clause` and its value, up to the next space.
+fn without(sql: &str, clause: &str) -> String {
+    let Some(start) = sql.find(clause) else {
+        return sql.to_owned();
+    };
+    let rest = &sql[start + clause.len()..];
+    let end = rest
+        .find(' ')
+        .map_or(sql.len(), |i| sql.len() - rest.len() + i);
+    format!("{}{}", &sql[..start], &sql[end..])
 }
 
 impl Migrate for MySqlConnection {
@@ -329,6 +432,34 @@ CREATE TABLE IF NOT EXISTS {table_name} (
             .await?;
 
             Ok(())
+        })
+    }
+
+    fn convert_rollup<'e>(
+        &'e mut self,
+        table_name: &'e str,
+        old_versions: &'e [i64],
+        baseline: &'e [Migration],
+    ) -> BoxFuture<'e, Result<bool, MigrateError>> {
+        Box::pin(async move {
+            let mut tx = self.begin().await?;
+            let versions: Vec<String> = old_versions.iter().map(i64::to_string).collect();
+            let deleted = tx
+                .execute(AssertSqlSafe(format!(
+                    "DELETE FROM {table_name} WHERE version IN ({})",
+                    versions.join(", ")
+                )))
+                .await?
+                .rows_affected();
+            // another process converted or changed the history first; dropping `tx` rolls back
+            if deleted != old_versions.len() as u64 {
+                return Ok(false);
+            }
+            for migration in baseline {
+                Migrate::skip(&mut *tx, table_name, migration).await?;
+            }
+            tx.commit().await?;
+            Ok(true)
         })
     }
 }

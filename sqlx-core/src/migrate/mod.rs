@@ -4,14 +4,20 @@ mod migrate;
 mod migration;
 mod migration_type;
 mod migrator;
+mod rollup;
 mod source;
 
 pub use error::MigrateError;
-pub use migrate::{Migrate, MigrateDatabase};
+pub use migrate::{Dump, Migrate, MigrateDatabase};
 pub use migration::{AppliedMigration, Migration};
 pub use migration_type::MigrationType;
 pub use migrator::Migrator;
+pub use rollup::Baseline;
 pub use source::{MigrationSource, ResolveConfig, ResolveWith};
 
 #[doc(hidden)]
-pub use source::{resolve_blocking, resolve_blocking_with_config};
+pub use rollup::RollupPlan;
+#[doc(hidden)]
+pub use source::{
+    resolve_blocking, resolve_blocking_with_config, resolve_rollup_blocking, ResolvedRollup,
+};

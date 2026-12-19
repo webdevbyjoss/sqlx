@@ -8,7 +8,7 @@ use clap::{
 };
 #[cfg(feature = "completions")]
 use clap_complete::Shell;
-use sqlx::migrate::{MigrateError, Migrator, ResolveWith};
+use sqlx::migrate::{resolve_rollup_blocking, MigrateError, Migrator, ResolveWith};
 use std::env;
 use std::ops::{Deref, Not};
 use std::path::PathBuf;
@@ -289,6 +289,31 @@ pub enum MigrateCommand {
         connect_opts: ConnectOpts,
     },
 
+    /// Replace the migrations up to `--through` with a baseline that builds the same database.
+    ///
+    /// Moves those files to `.old/`, replays them on a scratch database and dumps it into three
+    /// baseline files (schema, seed rows, constraints), then runs the check and writes
+    /// `.old/BASELINE`. Needs permission to create databases.
+    ///
+    /// `sqlx migrate rollup check` runs only the check: it builds one scratch database from
+    /// `.old/` and one from the baseline, compares them, and writes the baseline checksums to
+    /// `BASELINE` when they match.
+    Rollup {
+        #[clap(subcommand)]
+        check: Option<RollupCheck>,
+
+        #[clap(flatten)]
+        opts: RollupOpts,
+
+        /// The last migration to replace.
+        #[clap(long)]
+        through: Option<i64>,
+
+        /// The version of the first baseline file.
+        #[clap(long, default_value_t = 1)]
+        start: i64,
+    },
+
     /// Generate a `build.rs` to trigger recompilation when a new migration is added.
     ///
     /// Must be run in a Cargo project root.
@@ -303,6 +328,24 @@ pub enum MigrateCommand {
         #[clap(long)]
         force: bool,
     },
+}
+
+#[derive(clap::Subcommand, Debug)]
+pub enum RollupCheck {
+    /// Check that the baseline builds the same database as `.old/`.
+    Check(RollupOpts),
+}
+
+#[derive(Args, Debug)]
+pub struct RollupOpts {
+    #[clap(flatten)]
+    pub source: MigrationSourceOpt,
+
+    #[clap(flatten)]
+    pub config: ConfigOpt,
+
+    #[clap(flatten)]
+    pub connect_opts: ConnectOpts,
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -383,11 +426,19 @@ impl MigrationSourceOpt {
     }
 
     pub async fn resolve(&self, config: &Config) -> Result<Migrator, MigrateError> {
-        Migrator::new(ResolveWith(
-            self.resolve_path(config),
-            config.migrate.to_resolve_config(),
-        ))
-        .await
+        let path = self.resolve_path(config);
+        let mut migrator =
+            Migrator::new(ResolveWith(path, config.migrate.to_resolve_config())).await?;
+        let rollup = resolve_rollup_blocking(path.as_ref(), &config.migrate.to_resolve_config())
+            .map_err(|e| MigrateError::Source(e.into()))?;
+        if let Some(rollup) = rollup {
+            migrator.set_rollup(
+                rollup.old.into_iter().map(|m| m.0).collect(),
+                rollup.baseline,
+            );
+            migrator.check_rollup(false)?;
+        }
+        Ok(migrator)
     }
 }
 

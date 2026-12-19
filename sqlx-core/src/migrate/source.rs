@@ -29,6 +29,13 @@ use std::path::{Path, PathBuf};
 /// changes and it has already been run, this will cause an error.
 pub trait MigrationSource<'s>: Debug {
     fn resolve(self) -> BoxFuture<'s, Result<Vec<Migration>, BoxDynError>>;
+
+    /// The migrations directory, where [`Migrator::new()`][crate::migrate::Migrator::new]
+    /// looks for a rollup in `.old/`.
+    #[doc(hidden)]
+    fn dir(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 impl<'s> MigrationSource<'s> for &'s Path {
@@ -37,9 +44,17 @@ impl<'s> MigrationSource<'s> for &'s Path {
         // since it might require going to disk to fetch filesystem data.
         self.to_owned().resolve()
     }
+
+    fn dir(&self) -> Option<PathBuf> {
+        Some(self.to_path_buf())
+    }
 }
 
 impl MigrationSource<'static> for PathBuf {
+    fn dir(&self) -> Option<PathBuf> {
+        Some(self.clone())
+    }
+
     fn resolve(self) -> BoxFuture<'static, Result<Vec<Migration>, BoxDynError>> {
         // Technically this could just be `Box::pin(spawn_blocking(...))`
         // but that would actually be a breaking behavior change because it would call
@@ -291,6 +306,37 @@ pub fn resolve_blocking_with_config(
     migrations.sort();
 
     Ok(migrations)
+}
+
+/// A rollup found in `.old/` of a migrations directory.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ResolvedRollup {
+    pub old: Vec<(Migration, PathBuf)>,
+    pub baseline: String,
+    pub baseline_path: PathBuf,
+}
+
+/// Resolve `<path>/.old/` and read its `BASELINE`, if the folder exists.
+#[doc(hidden)]
+pub fn resolve_rollup_blocking(
+    path: &Path,
+    config: &ResolveConfig,
+) -> Result<Option<ResolvedRollup>, ResolveError> {
+    let dir = path.join(".old");
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let baseline_path = dir.join("BASELINE");
+    let baseline = fs::read_to_string(&baseline_path).map_err(|e| ResolveError {
+        message: format!("error reading {}", baseline_path.display()),
+        source: Some(e),
+    })?;
+    Ok(Some(ResolvedRollup {
+        old: resolve_blocking_with_config(&dir, config)?,
+        baseline,
+        baseline_path,
+    }))
 }
 
 fn checksum_with(sql: &str, ignored_chars: &BTreeSet<char>) -> Vec<u8> {

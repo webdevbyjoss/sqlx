@@ -87,17 +87,16 @@ flowchart TD
 The conversion itself is one transaction:
 
 ```sql
-BEGIN;                                  -- BEGIN IMMEDIATE on SQLite
-DELETE FROM _sqlx_migrations WHERE version = ANY($1);   -- old-set versions, batched on MySQL and SQLite
--- the deleted row count must match the old-set rows sqlx read before, otherwise ROLLBACK and start over
-INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
-VALUES /* one row per BASELINE line, execution_time -1 like skip does */;
+BEGIN;
+DELETE FROM _sqlx_migrations WHERE version IN (10, 11, ...);   -- the old-set versions
+-- the deleted row count must match the number of old-set versions, otherwise ROLLBACK and start over
+INSERT INTO _sqlx_migrations ...;   -- one row per BASELINE line, written by the driver's own skip
 COMMIT;
 ```
 
 If two processes try to convert at the same time, the second one will delete fewer rows than it expected, roll back, read the table again and see that the database is already converted. We need this check because we can't always rely on the lock: on SQLite the lock does nothing ([`migrate.rs` L149-L155](https://github.com/transact-rs/sqlx/blob/8d44fea7e6dc80c91b4b7811f269bd38818b19e3/sqlx-sqlite/src/migrate.rs#L149-L155)), `set_locking(false)` turns it off, and `sqlx migrate run` doesn't take it at all.
 
-Rows above the threshold are never deleted, so a mixed history keeps them. Before deleting the old rows sqlx logs them (version, description, `installed_on`), because after the conversion they are gone from the table.
+Rows above the threshold are never deleted, so a mixed history keeps them. Before deleting the old rows sqlx logs their version and description, because after the conversion they are gone from the table.
 
 ## Rollout
 
@@ -223,10 +222,10 @@ Some cases we can only report, and the author has to resolve them:
 
 | Item | Default or compatibility |
 |---|---|
-| `Migrate::convert_rollup(table_name, old_versions, expected_rows, baseline)` | Default body returns `MigrateError::RollupNotSupported`, as `skip` does ([`migrate.rs` L83-L89](https://github.com/transact-rs/sqlx/blob/8d44fea7e6dc80c91b4b7811f269bd38818b19e3/sqlx-core/src/migrate/migrate.rs#L83-L89)); forwarded by `AnyConnection` like `skip` ([`any/migrate.rs` L103](https://github.com/transact-rs/sqlx/blob/8d44fea7e6dc80c91b4b7811f269bd38818b19e3/sqlx-core/src/any/migrate.rs#L103)) |
+| `Migrate::convert_rollup(table_name, old_versions, baseline) -> bool` | Default body returns `MigrateError::RollupNotSupported`, as `skip` does ([`migrate.rs` L83-L89](https://github.com/transact-rs/sqlx/blob/8d44fea7e6dc80c91b4b7811f269bd38818b19e3/sqlx-core/src/migrate/migrate.rs#L83-L89)); forwarded by `AnyConnection` like `skip` ([`any/migrate.rs` L103](https://github.com/transact-rs/sqlx/blob/8d44fea7e6dc80c91b4b7811f269bd38818b19e3/sqlx-core/src/any/migrate.rs#L103)) |
 | `MigrateDatabase::dump_database(url, table_name) -> Result<Dump, sqlx::Error>`, `Dump { schema, data, post_data }` | Default body returns `Error::Migrate(MigrateError::DumpNotSupported)`; new entry in `AnyMigrateDatabase` |
-| `Migrator::new(path)` | Also reads `.old/` and `BASELINE` when present |
-| `Migrator::set_rollup(old: Vec<Migration>, baseline: Baseline)` | For custom `MigrationSource`s and `with_migrations`, whose single list can't carry the old set |
+| `Migrator::new(path)` | Also reads `.old/` and `BASELINE` when the source is a path |
+| `Migrator::set_rollup(old: Vec<Migration>, baseline: &str)` | For custom `MigrationSource`s and `with_migrations`, whose single list can't carry the old set |
 | Hidden `Migrator` fields for the old set and `BASELINE` | Semver-exempt; `migrate!()` keeps emitting `..Migrator::DEFAULT` ([`migrate.rs` L136-L142](https://github.com/transact-rs/sqlx/blob/8d44fea7e6dc80c91b4b7811f269bd38818b19e3/sqlx-macros-core/src/migrate.rs#L136-L142)) |
 | `Migration` | Unchanged; its fields are public and built by struct literal ([`migration.rs` L9-L17](https://github.com/transact-rs/sqlx/blob/8d44fea7e6dc80c91b4b7811f269bd38818b19e3/sqlx-core/src/migrate/migration.rs#L9-L17)) |
 | `MigrateError::{RollupNotSupported, DumpNotSupported, RollupStray(i64), RollupUnchecked(i64), RollupTargetBelowThreshold(i64), RevertPastRollup(i64)}` | The enum is `#[non_exhaustive]` |

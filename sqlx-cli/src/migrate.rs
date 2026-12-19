@@ -2,10 +2,13 @@ use crate::config::Config;
 use crate::opt::{AddMigrationOpts, ConnectOpts, MigrationSourceOpt};
 use anyhow::{bail, Context};
 use console::style;
-use sqlx::migrate::{AppliedMigration, Migrate, MigrateError, MigrationType, Migrator};
-use sqlx::Connection;
+use sqlx::migrate::{
+    AppliedMigration, Baseline, Dump, Migrate, MigrateDatabase, MigrateError, Migration,
+    MigrationType, Migrator,
+};
+use sqlx::{Any, AnyConnection, Connection};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::fs::{self, File};
 use std::path::Path;
@@ -18,7 +21,21 @@ pub async fn add(opts: AddMigrationOpts) -> anyhow::Result<()> {
 
     fs::create_dir_all(source).context("Unable to create migrations directory")?;
 
-    let migrator = opts.source.resolve(&config).await?;
+    let mut migrator = opts.source.resolve(&config).await?;
+
+    // infer from the files written after a rollup, falling back to the ones it replaced
+    if let Some(baseline) = migrator.baseline()? {
+        let after: Vec<Migration> = migrator
+            .iter()
+            .filter(|m| m.version > baseline.threshold())
+            .cloned()
+            .collect();
+        migrator.migrations = if after.is_empty() {
+            migrator.old_migrations.clone()
+        } else {
+            after.into()
+        };
+    }
 
     let version_prefix = opts.version_prefix(&config, &migrator);
 
@@ -140,12 +157,33 @@ pub async fn info(
     conn.ensure_migrations_table(config.migrate.table_name())
         .await?;
 
-    let applied_migrations: HashMap<_, _> = conn
+    let applied = conn
         .list_applied_migrations(config.migrate.table_name())
-        .await?
-        .into_iter()
-        .map(|m| (m.version, m))
-        .collect();
+        .await?;
+    let applied_migrations: HashMap<_, _> = applied.iter().map(|m| (m.version, m)).collect();
+
+    if let Some(baseline) = migrator.baseline()? {
+        for migration in migrator.old_migrations.iter() {
+            if !migration.migration_type.is_down_migration() {
+                let status = match applied_migrations.contains_key(&migration.version) {
+                    true => style("installed (replaced by rollup)").green(),
+                    false => style("replaced by rollup").dim(),
+                };
+                println!(
+                    "{}/{} {}",
+                    style(migration.version).cyan(),
+                    status,
+                    migration.description
+                );
+            }
+        }
+        let plan = match migrator.plan_rollup(&baseline, &applied, None)? {
+            None => "on the baseline history",
+            Some(plan) if plan.convert => "on the replaced history; the next run converts it",
+            Some(_) => "on the replaced history; set convert to true to convert it",
+        };
+        println!("Database is {plan}");
+    }
 
     for migration in migrator.iter() {
         if migration.migration_type.is_down_migration() {
@@ -202,7 +240,11 @@ fn validate_applied_migrations(
         return Ok(());
     }
 
-    let migrations: HashSet<_> = migrator.iter().map(|m| m.version).collect();
+    let migrations: HashSet<_> = migrator
+        .iter()
+        .chain(migrator.old_migrations.iter())
+        .map(|m| m.version)
+        .collect();
 
     for applied_migration in applied_migrations {
         if !migrations.contains(&applied_migration.version) {
@@ -223,6 +265,7 @@ pub async fn run(
     skip: bool,
 ) -> anyhow::Result<()> {
     let migrator = migration_source.resolve(config).await?;
+    let baseline = migrator.check_rollup(config.migrate.require_rollup_check)?;
 
     if let Some(target_version) = target_version {
         if !migrator.version_exists(target_version) {
@@ -244,13 +287,55 @@ pub async fn run(
         bail!(MigrateError::Dirty(version));
     }
 
-    let applied_migrations = conn
+    let mut applied_migrations = conn
         .list_applied_migrations(config.migrate.table_name())
         .await?;
+
+    // a database still on the history a rollup replaced skips the baseline until converted
+    let mut old_threshold = None;
+    if let Some(baseline) = &baseline {
+        if let Some(plan) = migrator.plan_rollup(baseline, &applied_migrations, target_version)? {
+            let text = match (dry_run, skip) {
+                (true, _) => "Can apply",
+                (false, true) => "Skipped on request",
+                (false, false) => "Applied",
+            };
+            let missing: Vec<_> = plan
+                .missing
+                .iter()
+                .map(|m| (m.version, m.description.clone()))
+                .collect();
+            let convert = plan.convert;
+            if dry_run || !convert {
+                old_threshold = Some(baseline.threshold());
+            }
+            if !dry_run {
+                applied_migrations = migrator
+                    .apply_rollup(&mut conn, baseline, plan, skip)
+                    .await?;
+            }
+            for (version, description) in missing {
+                println!(
+                    "{text} {}/{} {description}",
+                    style(version).cyan(),
+                    style("replaced").green()
+                );
+            }
+            if convert {
+                let verb = if dry_run { "Can replace" } else { "Replaced" };
+                println!(
+                    "{verb} the history rows of the {} replaced migrations with the baseline",
+                    migrator.old_migrations.len()
+                );
+            }
+        }
+    }
+
     validate_applied_migrations(&applied_migrations, &migrator, ignore_missing)?;
 
     let latest_version = applied_migrations
         .iter()
+        .filter(|m| old_threshold.is_none() || migrator.version_exists(m.version))
         .max_by(|x, y| x.version.cmp(&y.version))
         .map(|migration| migration.version)
         .unwrap_or(0);
@@ -266,8 +351,10 @@ pub async fn run(
         .collect();
 
     for migration in migrator.iter() {
-        if migration.migration_type.is_down_migration() {
-            // Skipping down migrations
+        if migration.migration_type.is_down_migration()
+            || old_threshold.is_some_and(|t| migration.version <= t)
+        {
+            // Skipping down migrations, and the baseline of an unconverted database
             continue;
         }
 
@@ -331,7 +418,12 @@ pub async fn revert(
 ) -> anyhow::Result<()> {
     let migrator = migration_source.resolve(config).await?;
 
+    // never revert below a rollup's baseline; 0 or less means down to it
+    let floor = migrator.baseline()?.map_or(i64::MIN, |b| b.threshold());
     if let Some(target_version) = target_version {
+        if target_version > 0 && target_version < floor {
+            bail!(MigrateError::RevertPastRollup(target_version));
+        }
         if target_version != 0 && !migrator.version_exists(target_version) {
             bail!(MigrateError::VersionNotPresent(target_version));
         }
@@ -375,7 +467,7 @@ pub async fn revert(
 
     let mut is_applied = false;
     for migration in migrator.iter().rev() {
-        if !migration.migration_type.is_down_migration() {
+        if !migration.migration_type.is_down_migration() || migration.version <= floor {
             // Skipping non down migration
             // This will skip any simple or up migration file
             continue;
@@ -423,6 +515,166 @@ pub async fn revert(
     let _ = conn.close().await;
 
     Ok(())
+}
+
+pub async fn rollup(
+    config: &Config,
+    migration_source: &MigrationSourceOpt,
+    connect_opts: &ConnectOpts,
+    through: Option<i64>,
+    start: i64,
+) -> anyhow::Result<()> {
+    let dir = Path::new(migration_source.resolve_path(config));
+    let old_dir = dir.join(".old");
+    let url = connect_opts.expect_db_url()?;
+
+    if let Some(through) = through {
+        anyhow::ensure!(
+            !old_dir.exists(),
+            "{} already exists: delete it once every database has converted, then roll up again",
+            old_dir.display()
+        );
+        let migrator = migration_source.resolve(config).await?;
+        let old: Vec<Migration> = migrator
+            .iter()
+            .filter(|m| m.version <= through)
+            .cloned()
+            .collect();
+        anyhow::ensure!(!old.is_empty(), "no migrations at or below {through}");
+        if let Some(next) = migrator.iter().find(|m| m.version > through) {
+            anyhow::ensure!(
+                start + 2 < next.version,
+                "the baseline versions {start} to {} must sort before migration {}",
+                start + 2,
+                next.version
+            );
+        }
+
+        let dump = scratch_dump(config, url, "a", old).await?;
+
+        fs::create_dir(&old_dir)?;
+        for (migration, path) in
+            sqlx::migrate::resolve_blocking_with_config(dir, &config.migrate.to_resolve_config())?
+        {
+            if migration.version <= through {
+                fs::rename(
+                    &path,
+                    old_dir.join(path.file_name().context("no file name")?),
+                )?;
+            }
+        }
+        let parts = [
+            ("schema", dump.schema),
+            ("seed", dump.data),
+            ("constraints", dump.post_data),
+        ];
+        for (version, (name, sql)) in (start..).zip(parts) {
+            let path = dir.join(format!("{version}_{name}.sql"));
+            println!("Creating {}", style(path.display()).cyan());
+            fs::write(
+                path,
+                format!("-- Generated by `sqlx migrate rollup`.\n{sql}"),
+            )?;
+        }
+        let baseline = Baseline {
+            files: (start..start + 3).map(|v| (v, None)).collect(),
+            ..Baseline::default()
+        };
+        fs::write(old_dir.join("BASELINE"), baseline.to_string())?;
+    }
+
+    let migrator = migration_source.resolve(config).await?;
+    let mut baseline = migrator.baseline()?.with_context(|| {
+        format!(
+            "no rollup: {} not found",
+            old_dir.join("BASELINE").display()
+        )
+    })?;
+    let files: Vec<Migration> = migrator
+        .iter()
+        .filter(|m| baseline.files.iter().any(|f| f.0 == m.version))
+        .cloned()
+        .collect();
+
+    let old = scratch_dump(config, url, "a", migrator.old_migrations.to_vec()).await?;
+    let new = scratch_dump(config, url, "b", files.clone()).await?;
+    let diff = dump_diff(&old, &new, &baseline.accept);
+    if !diff.is_empty() {
+        for line in &diff {
+            println!("{line}");
+        }
+        bail!(
+            "the baseline does not build the same database as .old/ \
+             (- only in .old/, + only in the baseline); fix the baseline files, \
+             or add an `accept <text>` line to BASELINE for a difference that is only printing"
+        );
+    }
+
+    for (version, checksum) in &mut baseline.files {
+        *checksum = files
+            .iter()
+            .find(|m| m.version == *version)
+            .map(|m| m.checksum.to_vec());
+    }
+    fs::write(old_dir.join("BASELINE"), baseline.to_string())?;
+    println!("The baseline builds the same database as .old/; checksums written to BASELINE");
+
+    Ok(())
+}
+
+/// Build a scratch database from `migrations`, dump it, and drop it.
+async fn scratch_dump(
+    config: &Config,
+    url: &str,
+    suffix: &str,
+    migrations: Vec<Migration>,
+) -> anyhow::Result<Dump> {
+    // `<url>_rollup_<suffix>`, keeping any query string
+    let (base, query) = url.split_once('?').map_or((url, ""), |(b, q)| (b, q));
+    let url = format!(
+        "{base}_rollup_{suffix}{}{query}",
+        if query.is_empty() { "" } else { "?" }
+    );
+    let table_name = config.migrate.table_name();
+
+    if Any::database_exists(&url).await? {
+        Any::drop_database(&url).await?;
+    }
+    Any::create_database(&url).await?;
+    let dump = async {
+        let mut migrator = Migrator::with_migrations(migrations);
+        migrator.dangerous_set_table_name(table_name.to_owned());
+        for schema in &config.migrate.create_schemas {
+            migrator.create_schema(schema.to_string());
+        }
+        let mut conn = AnyConnection::connect_with_driver_config(&url, &config.drivers).await?;
+        migrator.run_direct(None, &mut conn, false).await?;
+        conn.close().await?;
+        anyhow::Ok(Any::dump_database(&url, table_name).await?)
+    }
+    .await;
+    Any::drop_database(&url).await?;
+    dump
+}
+
+/// Lines only in `old` (`-`) or only in `new` (`+`), skipping lines that contain an accepted text.
+fn dump_diff(old: &Dump, new: &Dump, accept: &[String]) -> Vec<String> {
+    let mut counts = BTreeMap::<&str, i64>::new();
+    for (dump, n) in [(old, 1), (new, -1)] {
+        for line in [&dump.schema, &dump.data, &dump.post_data]
+            .iter()
+            .flat_map(|s| s.lines())
+        {
+            *counts.entry(line.trim()).or_default() += n;
+        }
+    }
+    counts
+        .into_iter()
+        .filter(|(line, n)| {
+            *n != 0 && !line.is_empty() && !accept.iter().any(|a| line.contains(a.as_str()))
+        })
+        .map(|(line, n)| format!("{} {line}", if n > 0 { "-" } else { "+" }))
+        .collect()
 }
 
 pub fn build_script(

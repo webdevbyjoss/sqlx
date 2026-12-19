@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use proc_macro2::{Span, TokenStream};
 use quote::{quote, ToTokens, TokenStreamExt};
 use sqlx_core::config::Config;
-use sqlx_core::migrate::{Migration, MigrationType};
+use sqlx_core::migrate::{Migration, MigrationType, Migrator};
 use syn::LitStr;
 
 pub const DEFAULT_PATH: &str = "./migrations";
@@ -110,7 +110,35 @@ pub fn expand_with_path(config: &Config, path: &Path) -> crate::Result<TokenStre
     let resolve_config = config.migrate.to_resolve_config();
 
     // Use the same code path to resolve migrations at compile time and runtime.
-    let migrations = sqlx_core::migrate::resolve_blocking_with_config(&path, &resolve_config)?
+    let migrations = sqlx_core::migrate::resolve_blocking_with_config(&path, &resolve_config)?;
+
+    let rollup = match sqlx_core::migrate::resolve_rollup_blocking(&path, &resolve_config)? {
+        Some(rollup) => {
+            let mut migrator =
+                Migrator::with_migrations(migrations.iter().map(|m| m.0.clone()).collect());
+            migrator.set_rollup(
+                rollup.old.iter().map(|m| m.0.clone()).collect(),
+                rollup.baseline,
+            );
+            migrator.check_rollup(config.migrate.require_rollup_check)?;
+
+            let old = rollup
+                .old
+                .into_iter()
+                .map(|(migration, path)| QuoteMigration { migration, path });
+            let baseline_path = rollup
+                .baseline_path
+                .to_str()
+                .ok_or("BASELINE path cannot be represented as a string")?;
+            quote! {
+                old_migrations: ::std::borrow::Cow::Borrowed(const {&[#(#old),*]}),
+                baseline: ::std::option::Option::Some(::std::borrow::Cow::Borrowed(include_str!(#baseline_path))),
+            }
+        }
+        None => quote! {},
+    };
+
+    let migrations = migrations
         .into_iter()
         .map(|(migration, path)| QuoteMigration { migration, path });
 
@@ -139,6 +167,7 @@ pub fn expand_with_path(config: &Config, path: &Path) -> crate::Result<TokenStre
             ]}),
             create_schemas: ::std::borrow::Cow::Borrowed(&[#(#create_schemas),*]),
             table_name: ::std::borrow::Cow::Borrowed(#table_name),
+            #rollup
             ..::sqlx::migrate::Migrator::DEFAULT
         }
     })

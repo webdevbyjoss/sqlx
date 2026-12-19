@@ -75,6 +75,7 @@ impl AnyDriver {
                 database_exists: DebugFn(|url| Box::pin(DB::database_exists(url))),
                 drop_database: DebugFn(|url| Box::pin(DB::drop_database(url))),
                 force_drop_database: DebugFn(|url| Box::pin(DB::force_drop_database(url))),
+                dump_database: DebugFn(|url, table| Box::pin(DB::dump_database(url, table))),
             }),
             ..Self::without_migrate::<DB>()
         }
@@ -100,6 +101,9 @@ pub struct AnyMigrateDatabase {
     database_exists: DebugFn<fn(&str) -> BoxFuture<'_, crate::Result<bool>>>,
     drop_database: DebugFn<fn(&str) -> BoxFuture<'_, crate::Result<()>>>,
     force_drop_database: DebugFn<fn(&str) -> BoxFuture<'_, crate::Result<()>>>,
+    #[cfg(feature = "migrate")]
+    dump_database:
+        DebugFn<for<'a> fn(&'a str, &'a str) -> BoxFuture<'a, crate::Result<crate::migrate::Dump>>>,
 }
 
 impl AnyMigrateDatabase {
@@ -117,6 +121,15 @@ impl AnyMigrateDatabase {
 
     pub fn force_drop_database<'a>(&self, url: &'a str) -> BoxFuture<'a, crate::Result<()>> {
         (self.force_drop_database)(url)
+    }
+
+    #[cfg(feature = "migrate")]
+    pub fn dump_database<'a>(
+        &self,
+        url: &'a str,
+        table_name: &'a str,
+    ) -> BoxFuture<'a, crate::Result<crate::migrate::Dump>> {
+        (self.dump_database)(url, table_name)
     }
 }
 
